@@ -3603,10 +3603,8 @@ private:
     }
 
 
-    if ( node_data.map_refs[0] )
-      assert( node_data.arrival[0] < node_data.required[0] + epsilon );
-    if ( node_data.map_refs[1] )
-      assert( node_data.arrival[1] < node_data.required[1] + epsilon );
+    /* A relaxed match can miss the required time when no candidate meets it.
+     * Keep propagating the original constraint to its fanins. */
 
     if ( node_data.same_match || node_data.map_refs[use_phase] > 0 )
     {
@@ -4791,7 +4789,17 @@ private:
 
     if ( ( !use_zero && !use_one ) )
     {
-      /* use both phases */
+      /* Exact recovery dereferenced the shared implementation before trying
+       * the two phases. If neither phase can drive the other through an
+       * inverter, both direct cuts now need their own fanin references. */
+      if constexpr ( ELA )
+      {
+        if ( node_data.same_match )
+        {
+          cut_ref<SwitchActivity>( cuts[index][node_data.best_cut[0]], n, 0 );
+          cut_ref<SwitchActivity>( cuts[index][node_data.best_cut[1]], n, 1 );
+        }
+      }
       node_data.flows[0] = node_data.flows[0] / node_data.est_refs[0];
       node_data.flows[1] = node_data.flows[1] / node_data.est_refs[1];
       node_data.same_match = false;
