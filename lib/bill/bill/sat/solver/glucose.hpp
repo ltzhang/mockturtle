@@ -4571,6 +4571,12 @@ inline lbool Solver::search(int nof_conflicts) {
                 return l_False;
 
             }
+            // Honour a conflict budget at every conflict rather than only at restarts, so a
+            // conflict-limited call cannot run on between restarts that dynamic policies delay.
+            if(!withinBudget()) {
+                cancelUntil(0);
+                return l_Undef;
+            }
             if(adaptStrategies && conflicts == 100000) {
                 cancelUntil(0);
                 adaptSolver();
