@@ -38,10 +38,6 @@
 #include <stdexcept>
 #include <cstdint>
 #include <limits>
-#include <memory>
-#include <cmath>
-#include <stdexcept>
-#include <type_traits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,49 +165,12 @@ struct emap_params
    * Total must be finite/nonnegative; a table need not be monotone. */
   std::function<double(std::uint32_t)> wire_cap_for_fanout;
 
-  /*! \brief Bounded per-node area-delay Pareto frontier (electrical model only). Each matched
-   * node keeps up to this many non-dominated (arrival, area) points per phase, and at each
-   * non-ELA round end every covered node is re-bound to the cheapest same-cut point that still
-   * meets its required time — now known from the COMPLETE cover, which is what per-match
-   * selection cannot see. 0 (default) = one best match per phase, byte-identical. Hard-capped
-   * at 8 points (see max_curve_points). */
-  uint32_t curve_points{ 0 };
-
   /*! \brief Optional single-input covering stage (electrical model only): after each load
    * refresh, every covered node may CHOOSE a library buffer on its output — the driver then sees
    * only the buffer's input capacitance while the buffer carries the sink load — priced by the
    * same block + slope × load model as every other candidate, with "no buffer" (the zero-cost
    * identity) always competing. Off (default): byte-identical mapping. */
   bool cover_buffer{ false };
-
-  /*! \brief Frontier through the covering DP (delay-oriented mapping only). After area recovery,
-   * every node keeps a bounded Pareto frontier of (arrival, area-flow) points per output phase,
-   * built by merging its leaves' frontiers through EVERY cut and match -- not only the chosen cut,
-   * which is all `curve_points` re-binds within. A backward pass then resolves each node against
-   * its required time (the cheapest point that meets it), which fixes the node's cut and match and
-   * pushes a required time onto each leaf, so the cover can trade a slower, cheaper leaf for a
-   * faster match above it. One exact-area round cleans up after. 0 (default) = off, byte-identical.
-   * Hard-capped at `max_frontier_points`. */
-  uint32_t frontier_points{ 0 };
-
-  /*! \brief How a frontier point charges a leaf's cost: `flow` divides it by the blended reference
-   * estimate (area flow), `cover` by the entering cover's actual reference count -- a leaf the cover
-   * does not use pays its whole cost, which keeps the resolution from buying new, unshared logic
-   * on the strength of fanout that is not there. `cover` measured better on real libraries. */
-  enum class frontier_share_t
-  {
-    flow,
-    cover
-  };
-  frontier_share_t frontier_share{ frontier_share_t::cover };
-
-  /*! \brief Resolution rounds: each re-derives the sharing from the cover the previous round kept,
-   * and the loop stops at the first round that keeps nothing. Clamped to 1..8. */
-  uint32_t frontier_rounds{ 4 };
-
-  /*! \brief Memory ceiling for total incremental frontier storage, in MiB. Checked BEFORE allocation; a network
-   * over it keeps the ordinary cover and reports the decline. */
-  double frontier_mem_budget_mb{ 1024.0 };
 
   /*! \brief Compute area-oriented alternative matches */
   bool use_match_alternatives{ true };
@@ -247,34 +206,6 @@ struct emap_stats
   double worst_load_ratio{ 0 };
   /*! \brief Output buffers the optional single-input covering stage chose (cover_buffer only). */
   uint32_t cover_buffers{ 0 };
-  /*! \brief Frontier through the covering DP (`frontier_points`). `frontier_ran` says the round
-   * committed a cover; otherwise `frontier_declined` names why it did not (empty when the round was
-   * never requested or not applicable, e.g. an area-oriented run). */
-  bool frontier_ran{ false };
-  /*! \brief The resolved cover was kept: it met the entering cover's delay target at a smaller
-   * exact area. When false after a run, the entering cover was restored unchanged. */
-  bool frontier_kept{ false };
-  uint32_t frontier_rounds_kept{ 0 }; /* resolution rounds that were kept */
-  std::string frontier_declined{};
-  uint32_t frontier_nodes{ 0 };        /* nodes that carried a frontier */
-  uint32_t frontier_max_size{ 0 };     /* largest per-phase frontier kept */
-  uint32_t frontier_trimmed{ 0 };      /* per-phase frontiers the bound cut down */
-  uint64_t frontier_bytes{ 0 };        /* total conservative incremental admission estimate */
-  uint64_t frontier_bytes_points{ 0 };
-  uint64_t frontier_bytes_headers{ 0 };
-  uint64_t frontier_bytes_saved_matches{ 0 };
-  uint64_t frontier_bytes_sharing{ 0 };
-  uint64_t frontier_bytes_resolution{ 0 };
-  uint64_t frontier_bytes_scratch{ 0 };
-  uint64_t frontier_bytes_allocator{ 0 }; /* page rounding + allocator allowance, not baseline RSS */
-  uint32_t frontier_cut_changes{ 0 };  /* covered (node, phase)s resolved onto a different cut */
-  uint32_t frontier_gate_changes{ 0 }; /* covered (node, phase)s resolved onto a different match */
-  uint32_t frontier_unmet{ 0 };        /* demanded (node, phase)s no point could meet (fastest used) */
-  double frontier_area_before{ 0 };    /* cover area entering the round */
-  double frontier_area_after{ 0 };     /* after the resolution and its exact-area clean-up */
-  double frontier_delay_before{ 0 };
-  double frontier_delay_after{ 0 };
-
   double power{ 0 };
   /*! \brief Power result. */
   uint32_t inverters{ 0 };
@@ -318,28 +249,6 @@ struct emap_stats
 
 namespace detail
 {
-
-/* Conservative per-array live allocation bound, qualified for glibc and mimalloc.
- * Include up to 64 bytes of array cookie/alignment padding BEFORE size-class rounding,
- * then one page for allocator metadata/rounding. This is not an arena or RSS bound. */
-inline bool frontier_allocation_bytes( uint64_t request, uint64_t& bytes )
-{
-  constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
-  if ( request > maximum - 64 )
-    return false;
-  uint64_t const padded = request + 64;
-  uint64_t rounded = 1;
-  while ( rounded < padded )
-  {
-    if ( rounded > maximum / 2 )
-      return false;
-    rounded *= 2;
-  }
-  if ( rounded > maximum - 4096 )
-    return false;
-  bytes = rounded + 4096;
-  return true;
-}
 
 #pragma region cut set
 template<unsigned NInputs>
@@ -960,9 +869,6 @@ public:
     std::tie( lib_inv_area, lib_inv_delay, lib_inv_id ) = library.get_inverter_info();
     std::tie( lib_buf_area, lib_buf_delay, lib_buf_id ) = library.get_buffer_info();
     std::tie( lib_inv_cap, lib_inv_slope ) = library.get_inverter_electrical();
-    curve_budget = std::min( ps.curve_points, max_curve_points );
-    if ( curve_budget > 0 )
-      curves.resize( ntk.size() );
     buffer_stage = ps.cover_buffer && ps.electrical_model && library.has_buffer_drives();
     if ( buffer_stage )
       node_buffers.resize( ntk.size() );
@@ -987,9 +893,6 @@ public:
     std::tie( lib_inv_area, lib_inv_delay, lib_inv_id ) = library.get_inverter_info();
     std::tie( lib_buf_area, lib_buf_delay, lib_buf_id ) = library.get_buffer_info();
     std::tie( lib_inv_cap, lib_inv_slope ) = library.get_inverter_electrical();
-    curve_budget = std::min( ps.curve_points, max_curve_points );
-    if ( curve_budget > 0 )
-      curves.resize( ntk.size() );
     buffer_stage = ps.cover_buffer && ps.electrical_model && library.has_buffer_drives();
     if ( buffer_stage )
       node_buffers.resize( ntk.size() );
@@ -1189,40 +1092,6 @@ private:
       {
         return false;
       }
-    }
-
-    /* frontier through the covering DP (opt-in; see emap_params::frontier_points) */
-    if ( ps.frontier_points > 0 && !ps.area_oriented_mapping )
-    {
-      uint32_t const rounds = std::max( 1u, std::min( ps.frontier_rounds, 8u ) );
-      double first_area = 0.0, first_delay = 0.0;
-      uint32_t cut_changes = 0, gate_changes = 0;
-      for ( uint32_t r = 0; r < rounds; ++r )
-      {
-        if ( !compute_mapping_frontier() )
-          return false;
-        if ( r == 0 )
-        {
-          first_area = st.frontier_area_before;
-          first_delay = st.frontier_delay_before;
-        }
-        if ( !st.frontier_ran || !st.frontier_kept )
-          break;
-        ++st.frontier_rounds_kept;
-        cut_changes += st.frontier_cut_changes;
-        gate_changes += st.frontier_gate_changes;
-      }
-      /* report the whole loop: from the cover it entered with to the one it leaves */
-      if ( st.frontier_rounds_kept > 0 )
-      {
-        st.frontier_kept = true;
-        st.frontier_area_after = area;
-        st.frontier_delay_after = frontier_current_delay();
-        st.frontier_cut_changes = cut_changes;
-        st.frontier_gate_changes = gate_changes;
-      }
-      st.frontier_area_before = first_area;
-      st.frontier_delay_before = first_delay;
     }
 
     return true;
@@ -1896,7 +1765,7 @@ private:
   }
 
   template<bool SwitchActivity>
-  bool compute_mapping_exact_reversed( bool record_stats = true )
+  bool compute_mapping_exact_reversed()
   {
     for ( auto it = topo_order.rbegin(); it != topo_order.rend(); ++it )
     {
@@ -1989,7 +1858,7 @@ private:
     propagate_arrival_times();
 
     /* round stats */
-    if ( ps.verbose && record_stats )
+    if ( ps.verbose )
     {
       float area_gain = float( ( area_old - area ) / area_old * 100 );
       std::stringstream stats{};
@@ -2236,8 +2105,8 @@ private:
    * covered signal decides between the zero-cost identity ("no buffer" — the wire branch) and a
    * library buffer drive, priced by the same block + slope × load model as every other candidate.
    * An active buffer REWRITES node_loads[index][phase] to the load the DRIVER actually sees (the
-   * buffer's input capacitance + wire), so every existing reader — gate_delay, gate_load_legal,
-   * the curve re-bind — prices the buffered driver without knowing buffers exist; the sink load
+   * buffer's input capacitance + wire), so every existing reader — gate_delay, gate_load_legal
+   * — prices the buffered driver without knowing buffers exist; the sink load
    * the buffer carries is kept in the choice for legality reporting and buffer_delay_at.
    *
    * Decision rule, mirroring the match pick's legality-first shape: a buffer is chosen when it
@@ -2427,897 +2296,7 @@ private:
     }
   }
 
-  /* --- area-delay frontier (electrical model; ps.curve_points > 0) ------------------------- */
-
-  /*! \brief Offer a matched candidate to a node's bounded (arrival, area) frontier.
-   *
-   * Dominance-pruned: a point no better in BOTH arrival and area than an existing one is
-   * dropped, and a point that dominates existing ones evicts them. When the budget is full the
-   * worst-area point is evicted only if the newcomer is cheaper, so the frontier keeps its
-   * extremes. */
-  void curve_offer( uint32_t index, uint8_t phase, supergate<NInputs> const* gate, double arrival,
-                    float area, float flow, uint16_t polarity, uint32_t cut_index, uint32_t size )
-  {
-    if ( curve_budget == 0 || index >= curves.size() )
-      return;
-
-    curve_set& cs = curves[index][phase];
-
-    for ( uint8_t i = 0; i < cs.size; ++i )
-    {
-      auto const& p = cs.points[i];
-      if ( p.cut != cut_index )
-        continue;
-      /* an existing point on this cut is at least as good in both dimensions */
-      if ( p.arrival <= arrival + epsilon && p.area <= area + epsilon )
-        return;
-    }
-
-    /* drop the points this candidate dominates */
-    uint8_t w = 0;
-    for ( uint8_t i = 0; i < cs.size; ++i )
-    {
-      auto const& p = cs.points[i];
-      const bool dominated =
-          ( p.cut == cut_index ) && ( arrival <= p.arrival + epsilon ) && ( area <= p.area + epsilon );
-      if ( !dominated )
-        cs.points[w++] = cs.points[i];
-    }
-    cs.size = w;
-
-    if ( cs.size >= max_curve_points )
-    {
-      /* full: replace the largest-area point, and only if this one is cheaper */
-      uint8_t worst = 0;
-      for ( uint8_t i = 1; i < cs.size; ++i )
-        if ( cs.points[i].area > cs.points[worst].area )
-          worst = i;
-      if ( cs.points[worst].area <= area )
-        return;
-      cs.points[worst] = best_gate_emap<NInputs>{ gate, arrival, area, flow, polarity, cut_index, size };
-      return;
-    }
-
-    cs.points[cs.size++] =
-        best_gate_emap<NInputs>{ gate, arrival, area, flow, polarity, cut_index, size };
-  }
-
-  /*! \brief Re-bind each covered node to the cheapest frontier point that still meets its
-   * required time, now that the required times come from the COMPLETE cover.
-   *
-   * Only points on the node's chosen cut are eligible, so a re-bind never changes which leaves
-   * the node reads: references, area accounting and the cover structure stay valid and only the
-   * cell changes. Each candidate's arrival is recomputed from the current leaf arrivals rather
-   * than reusing the value stored at match time, which was measured under a different load
-   * estimate.
-   *
-   * This is what `use_match_alternatives` cannot do: it also keeps a second point per phase, but
-   * picks it during matching, against the PREVIOUS round's required times. */
-  void reselect_from_curves()
-  {
-    if ( curve_budget == 0 )
-      return;
-    uint32_t rebinds = 0;
-
-    for ( auto const& n : topo_order )
-    {
-      if ( ntk.is_constant( n ) || ntk.is_pi( n ) )
-        continue;
-
-      uint32_t const index = ntk.node_to_index( n );
-      if ( index >= curves.size() )
-        continue;
-      auto& node_data = node_match[index];
-
-      for ( uint8_t phase = 0; phase < 2; ++phase )
-      {
-        if ( node_data.map_refs[phase] == 0 || node_data.best_gate[phase] == nullptr )
-          continue;
-
-        curve_set const& cs = curves[index][phase];
-        if ( cs.size < 2 )
-          continue;
-
-        double const required = node_data.required[phase];
-        auto const& cut = cuts[index][node_data.best_cut[phase]];
-
-        supergate<NInputs> const* best = node_data.best_gate[phase];
-        float best_area = node_data.area[phase];
-        double best_arrival = node_data.arrival[phase];
-        uint16_t best_polarity = node_data.phase[phase];
-
-        for ( uint8_t i = 0; i < cs.size; ++i )
-        {
-          auto const& p = cs.points[i];
-          if ( p.gate == nullptr || p.cut != node_data.best_cut[phase] )
-            continue;
-
-          /* recompute this candidate's arrival under the CURRENT load estimate */
-          double arrival = 0.0;
-          uint32_t ctr = 0u;
-          for ( auto l : cut )
-          {
-            uint8_t const leaf_phase = ( p.phase >> ctr ) & 1;
-            arrival = std::max( arrival, node_match[l].arrival[leaf_phase] +
-                                             gate_delay( p.gate, ctr, index, phase ) );
-            ++ctr;
-          }
-
-          if ( arrival > required + epsilon )
-            continue; /* does not meet the node's required time */
-          if ( ps.electrical_model && !gate_load_legal( p.gate, index, phase ) &&
-               gate_load_legal( best, index, phase ) )
-            continue; /* never trade a drive-legal binding for an illegal one */
-          if ( p.area + epsilon >= best_area )
-            continue; /* not cheaper */
-
-          best = p.gate;
-          best_area = p.area;
-          best_arrival = arrival;
-          best_polarity = p.phase;
-        }
-
-        if ( best != node_data.best_gate[phase] )
-        {
-          node_data.best_gate[phase] = best;
-          node_data.area[phase] = best_area;
-          node_data.arrival[phase] = best_arrival;
-          node_data.phase[phase] = best_polarity;
-          ++rebinds;
-        }
-      }
-    }
-
-    if ( ps.verbose && rebinds > 0 )
-    {
-      std::stringstream stats{};
-      stats << fmt::format( "[i] Frontier : re-bound {} node(s) against the complete cover's required times\n", rebinds );
-      st.round_stats.push_back( stats.str() );
-    }
-  }
-
   /* --- end electrical model --------------------------------------------------------------- */
-
-  /* --- frontier through the covering DP (emap_params::frontier_points) --------------------- */
-
-  /* One point of a node-phase frontier: implementing the phase this way can arrive at `arrival`
-   * for an estimated area-flow `cost` (the gate plus each leaf's cost shared over its estimated
-   * references). A `via_inv` point is the opposite phase's DIRECT point `cut`/`gate`/`polarity`
-   * plus the library inverter; it never refers to another via_inv point, so resolution cannot
-   * loop between phases. */
-  struct frontier_point
-  {
-    double arrival;
-    float cost;
-    supergate<NInputs> const* gate;
-    uint16_t cut;
-    uint16_t polarity;
-    bool via_inv;
-    uint64_t order{ 0 }; /* stable tie order without stable_sort's unbounded temporary allocation */
-  };
-
-  /* Non-owning bounded view. One exact-size point slab owns every stored frontier; candidate
-   * slabs are also sized at admission. No insertion can trigger hidden capacity growth. */
-  struct frontier_list
-  {
-    frontier_point* data{ nullptr };
-    std::size_t count{ 0 }, capacity{ 0 };
-    frontier_point* begin() const { return data; }
-    frontier_point* end() const { return count ? data + count : data; }
-    std::size_t size() const { return count; }
-    bool empty() const { return count == 0; }
-    void clear() { count = 0; }
-    frontier_point& operator[]( std::size_t i ) const { return data[i]; }
-    void push_back( frontier_point const& p )
-    {
-      if ( count == capacity )
-        throw std::length_error( "frontier candidate capacity exhausted" );
-      data[count++] = p;
-    }
-  };
-  struct frontier_decision
-  {
-    bool used[2]{ false, false };
-    frontier_point pick[2]{};
-    int inverted{ -1 };
-  };
-
-  /* Exact-size iterative DFS frames preserve recursive child-return float accumulation and
-   * the same-match increment AFTER the child returns. Only the opt-in round uses this path. */
-  struct frontier_walk_frame
-  {
-    cut_t const* cut{ nullptr };
-    uint32_t next{ 0 };
-    uint16_t polarity{ 0 };
-    float count{ 0 };
-    uint64_t pending{ std::numeric_limits<uint64_t>::max() };
-  };
-  enum class frontier_walk_mode
-  {
-    reference,
-    dereference,
-    visit
-  };
-  frontier_walk_frame* frontier_frames{ nullptr };
-  uint64_t* frontier_visits{ nullptr };
-  std::size_t frontier_frame_capacity{ 0 }, frontier_visit_capacity{ 0 }, frontier_visit_count{ 0 };
-
-  float frontier_cut_walk( cut_t const& root_cut, node<Ntk> const& root, uint8_t phase, frontier_walk_mode mode )
-  {
-    std::size_t depth = 0;
-    auto push = [&]( cut_t const& cut, uint32_t index, uint8_t ph ) {
-      if ( depth == frontier_frame_capacity )
-        throw std::length_error( "frontier traversal frame capacity exhausted" );
-      frontier_frames[depth++] = { &cut, 0, node_match[index].phase[ph], node_match[index].area[ph], std::numeric_limits<uint64_t>::max() };
-    };
-    auto add_reference = [&]( frontier_walk_frame& frame, uint32_t leaf, uint8_t ph ) {
-      auto& d = node_match[leaf];
-      if ( d.map_refs[ph]++ == 0u && d.best_gate[ph] == nullptr )
-        frame.count += lib_inv_area;
-    };
-    push( root_cut, ntk.node_to_index( root ), phase );
-    while ( depth )
-    {
-      auto& frame = frontier_frames[depth - 1];
-      if ( frame.pending != std::numeric_limits<uint64_t>::max() )
-      {
-        add_reference( frame, static_cast<uint32_t>( frame.pending >> 1 ), frame.pending & 1 );
-        frame.pending = std::numeric_limits<uint64_t>::max();
-      }
-      if ( frame.next == frame.cut->size() )
-      {
-        float const count = frame.count;
-        if ( --depth == 0 )
-          return count;
-        frontier_frames[depth - 1].count += count;
-        continue;
-      }
-      uint32_t const position = frame.next++;
-      uint32_t const leaf = *( frame.cut->begin() + position );
-      /* Polarity is captured from the current gate when its frame is pushed. */
-      uint8_t const ph = ( frame.polarity >> position ) & 1;
-      auto const n = ntk.index_to_node( leaf );
-      if ( ntk.is_constant( n ) )
-        continue;
-      if ( mode == frontier_walk_mode::visit )
-      {
-        if ( frontier_visit_count == frontier_visit_capacity )
-          throw std::length_error( "frontier visit log capacity exhausted" );
-        frontier_visits[frontier_visit_count++] = ( uint64_t( leaf ) << 1 ) | ph;
-      }
-      auto& d = node_match[leaf];
-      if ( ntk.is_pi( n ) )
-      {
-        bool const last = mode == frontier_walk_mode::dereference ? --d.map_refs[ph] == 0u : d.map_refs[ph]++ == 0u;
-        if ( ph && last )
-          frame.count += lib_inv_area;
-        continue;
-      }
-      bool descend = false;
-      if ( mode == frontier_walk_mode::dereference )
-      {
-        if ( d.same_match )
-        {
-          if ( --d.map_refs[ph] == 0u && d.best_gate[ph] == nullptr )
-            frame.count += lib_inv_area;
-          descend = !d.map_refs[0] && !d.map_refs[1];
-        }
-        else
-          descend = --d.map_refs[ph] == 0u;
-      }
-      else if ( d.same_match )
-      {
-        descend = !d.map_refs[0] && !d.map_refs[1];
-        if ( descend )
-          frame.pending = ( uint64_t( leaf ) << 1 ) | ph;
-        else
-          add_reference( frame, leaf, ph );
-      }
-      else
-        descend = d.map_refs[ph]++ == 0u;
-      if ( descend )
-        push( cuts[leaf][d.best_cut[ph]], leaf, ph );
-    }
-    return 0;
-  }
-
-  /* Keep the non-dominated points, fastest first (cost strictly falling), then cut the list to
-   * `limit`: the fastest and the cheapest always stay, the rest are taken evenly by rank. The
-   * sort is stable over insertion order (cut order, then match order), so ties resolve the same
-   * way every run. */
-  bool frontier_prune( frontier_list& pts, uint32_t limit ) const
-  {
-    if ( pts.empty() )
-      return false;
-    for ( std::size_t i = 0; i < pts.size(); ++i )
-      pts[i].order = i;
-    std::sort( pts.begin(), pts.end(), []( frontier_point const& a, frontier_point const& b ) {
-      if ( a.arrival != b.arrival )
-        return a.arrival < b.arrival;
-      if ( a.cost != b.cost )
-        return a.cost < b.cost;
-      return a.order < b.order;
-    } );
-    std::size_t kept = 0;
-    float best_cost = std::numeric_limits<float>::max();
-    for ( std::size_t i = 0; i < pts.size(); ++i )
-    {
-      if ( pts[i].cost < best_cost - epsilon )
-      {
-        best_cost = pts[i].cost;
-        pts[kept++] = pts[i];
-      }
-    }
-    bool const trimmed = kept > limit;
-    if ( trimmed )
-    {
-      /* Selected source indices increase and are >= destination indices: safe in place. */
-      for ( uint32_t j = 0; j < limit; ++j )
-      {
-        std::size_t const at = ( uint64_t( j ) * ( kept - 1 ) + ( limit - 1 ) / 2 ) / ( limit - 1 );
-        pts[j] = pts[at];
-      }
-      kept = limit;
-    }
-    pts.count = kept;
-    return trimmed;
-  }
-
-  /* The frontier a consumer sees for (leaf, phase): a PI or constant is one fixed point (a negated
-   * PI costs the inverter, shared like any other leaf cost); an internal node is its own list. */
-  frontier_list const& frontier_of( uint32_t leaf, uint8_t phase, std::array<frontier_list, 2> const* fr,
-                                    frontier_list& scratch ) const
-  {
-    auto const n = ntk.index_to_node( leaf );
-    if ( ntk.is_pi( n ) || ntk.is_constant( n ) )
-    {
-      scratch.clear();
-      float const cost = ( ntk.is_pi( n ) && phase == 1 ) ? static_cast<float>( lib_inv_area ) : 0.0f;
-      scratch.push_back( frontier_point{ node_match[leaf].arrival[phase], cost, nullptr, 0, 0, false } );
-      return scratch;
-    }
-    return fr[leaf][phase];
-  }
-
-  /* Merge the leaves' frontiers through one match. Every leaf starts at its cheapest point; the
-   * merged arrival is the latest shifted leaf arrival, so the only way to be faster is to move
-   * every leaf that attains it to its next faster point. Each step emits one merged point, and the
-   * walk ends when a critical leaf has no faster point: O(sum of leaf frontier sizes). */
-  void frontier_merge_match( uint32_t index, uint8_t phase, supergate<NInputs> const& gate, uint16_t polarity,
-                             uint16_t cut_index, cut_t const& cut, std::array<frontier_list, 2> const* fr,
-                             frontier_list& out, std::array<float, 2> const* frontier_share )
-  {
-    uint32_t const k = cut.size();
-    std::array<frontier_list const*, NInputs> lists{};
-    std::array<frontier_point, NInputs> scratch_points{};
-    std::array<frontier_list, NInputs> scratch{};
-    for ( uint32_t j = 0; j < NInputs; ++j )
-      scratch[j] = { &scratch_points[j], 0, 1 };
-    std::array<double, NInputs> shift{};
-    std::array<float, NInputs> share{};
-    std::array<uint32_t, NInputs> at{};
-    uint32_t i = 0;
-    for ( auto l : cut )
-    {
-      uint8_t const lph = ( polarity >> i ) & 1;
-      lists[i] = &frontier_of( l, lph, fr, scratch[i] );
-      if ( lists[i]->empty() )
-        return; /* the leaf phase cannot be implemented: neither can this match */
-      shift[i] = gate_delay( &gate, i, index, phase );
-      share[i] = frontier_share[l][lph];
-      at[i] = static_cast<uint32_t>( lists[i]->size() - 1 ); /* cheapest */
-      ++i;
-    }
-    while ( true )
-    {
-      double t = 0.0;
-      float cost = static_cast<float>( gate.area );
-      for ( uint32_t j = 0; j < k; ++j )
-      {
-        auto const& p = ( *lists[j] )[at[j]];
-        t = std::max( t, p.arrival + shift[j] );
-        cost += p.cost / share[j];
-      }
-      if ( t >= std::numeric_limits<float>::max() )
-        return;
-      out.push_back( frontier_point{ t, cost, &gate, cut_index, polarity, false } );
-      bool moved = false;
-      for ( uint32_t j = 0; j < k; ++j )
-      {
-        if ( ( *lists[j] )[at[j]].arrival + shift[j] < t - epsilon )
-          continue; /* not critical */
-        if ( at[j] == 0 )
-          return; /* a critical leaf is already at its fastest point */
-        --at[j];
-        moved = true;
-      }
-      if ( !moved )
-        return;
-    }
-  }
-
-  /* Reference (leaf, phase) as one more consumer -- the per-leaf body of cut_ref, for a primary
-   * output, which has no cut of its own. */
-  void frontier_ref_signal( uint32_t leaf, uint8_t leaf_phase )
-  {
-    auto const n = ntk.index_to_node( leaf );
-    if ( ntk.is_constant( n ) )
-      return;
-    if ( ntk.is_pi( n ) )
-    {
-      ++node_match[leaf].map_refs[leaf_phase];
-      return;
-    }
-    auto& d = node_match[leaf];
-    if ( d.same_match )
-    {
-      if ( !d.map_refs[0] && !d.map_refs[1] )
-        cut_ref<false>( cuts[leaf][d.best_cut[leaf_phase]], n, leaf_phase );
-      ++d.map_refs[leaf_phase];
-    }
-    else if ( d.map_refs[leaf_phase]++ == 0u )
-    {
-      cut_ref<false>( cuts[leaf][d.best_cut[leaf_phase]], n, leaf_phase );
-    }
-  }
-
-  double frontier_current_delay() const
-  {
-    double worst = 0.0;
-    ntk.foreach_po( [&]( auto const& s ) {
-      auto const index = ntk.node_to_index( ntk.get_node( s ) );
-      worst = std::max( worst, node_match[index].arrival[ntk.is_complemented( s ) ? 1 : 0] );
-    } );
-    return worst;
-  }
-
-  bool compute_mapping_frontier()
-  {
-    /* Shapes this round does not model keep the ordinary cover, and say so. */
-    auto decline = [&]( char const* why ) {
-      st.frontier_declined = why;
-      return true;
-    };
-    if ( ps.map_multioutput )
-      return decline( "multi-output matching is on (a multi-output match has no per-phase frontier)" );
-    if ( ps.cover_buffer )
-      return decline( "cover-buffer is on (a chosen buffer is not a frontier point)" );
-    if constexpr ( has_is_dont_touch_v<Ntk> )
-    {
-      bool boxed = false;
-      ntk.foreach_node( [&]( auto const& n ) { boxed = boxed || ntk.is_dont_touch( n ); } );
-      if ( boxed )
-        return decline( "the network holds dont-touch boxes" );
-    }
-
-    uint32_t const limit = std::max<uint32_t>( 2u, std::min( ps.frontier_points, max_frontier_points ) );
-    /* Derive scratch capacities from existing cuts/matches, without allocating or mutating
-     * the entering cover. A match emits at most 1 + sum(leaf_size - 1) points. */
-    uint64_t merged_capacity = 0, direct_capacity = 0;
-    auto checked_add = []( uint64_t a, uint64_t b, uint64_t& result ) {
-      if ( b > std::numeric_limits<uint64_t>::max() - a )
-        return false;
-      result = a + b;
-      return true;
-    };
-    auto checked_mul = []( uint64_t a, uint64_t b, uint64_t& result ) {
-      if ( b && a > std::numeric_limits<uint64_t>::max() / b )
-        return false;
-      result = a * b;
-      return true;
-    };
-    for ( auto const& n : topo_order )
-    {
-      if ( ntk.is_constant( n ) || ntk.is_pi( n ) )
-        continue;
-      auto const index = ntk.node_to_index( n );
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-      {
-        uint64_t phase_capacity = 0;
-        for ( auto const& cut : cuts[index] )
-        {
-          if ( ( *cut )->ignore || ( *cut )->supergates[ph] == nullptr )
-            continue;
-          uint64_t cap = 0;
-          if ( !checked_mul( ( *cut )->supergates[ph]->size(), 1 + uint64_t( cut->size() ) * ( limit - 1 ), cap ) ||
-               !checked_add( phase_capacity, limit, phase_capacity ) )
-            return decline( "frontier memory budget accounting overflow" );
-          merged_capacity = std::max( merged_capacity, cap );
-        }
-        direct_capacity = std::max( direct_capacity, phase_capacity );
-      }
-    }
-    uint64_t const nodes = ntk.size();
-    uint64_t point_count = 0, scratch_count = 0, visit_capacity = 0, walk_bytes = 0, visit_bytes = 0;
-    if ( !checked_mul( nodes, 2 * limit, point_count ) ||
-         !checked_mul( direct_capacity, 2, scratch_count ) ||
-         !checked_add( scratch_count, merged_capacity, scratch_count ) ||
-         !checked_add( scratch_count, 2 * limit, scratch_count ) ||
-         !checked_mul( point_count, sizeof( frontier_point ), st.frontier_bytes_points ) ||
-         !checked_mul( nodes, sizeof( std::array<frontier_list, 2> ), st.frontier_bytes_headers ) ||
-         !checked_mul( nodes, sizeof( node_match_emap<NInputs> ), st.frontier_bytes_saved_matches ) ||
-         !checked_mul( nodes, sizeof( std::array<float, 2> ), st.frontier_bytes_sharing ) ||
-         !checked_mul( nodes, 2 * sizeof( std::array<double, 2> ) + sizeof( std::array<bool, 2> ) + sizeof( frontier_decision ), st.frontier_bytes_resolution ) ||
-         !checked_mul( scratch_count, sizeof( frontier_point ), st.frontier_bytes_scratch ) )
-      return decline( "frontier memory budget accounting overflow" );
-    /* Each phase implementation expands at most once during a visit trial; every expanded
-     * cut adds at most CutSize leaf records. References prevent repeated shared expansion,
-     * including same_match after its DFS child returns. An acyclic path has <= nodes frames. */
-    if ( !checked_mul( nodes, 2 * uint64_t( CutSize ), visit_capacity ) ||
-         !checked_mul( visit_capacity, sizeof( uint64_t ), visit_bytes ) ||
-         !checked_mul( nodes, sizeof( frontier_walk_frame ), walk_bytes ) ||
-         !checked_add( st.frontier_bytes_scratch, visit_bytes, st.frontier_bytes_scratch ) ||
-         !checked_add( st.frontier_bytes_scratch, walk_bytes, st.frontier_bytes_scratch ) )
-      return decline( "frontier memory budget accounting overflow" );
-    /* Fixed allowance for local merge/resolve frames and allocation-free sort's logarithmic
-     * recursion. Fourteen exact-size heap arrays are rounded individually below, including
-     * array cookies/padding before size-class rounding. This is not a process-RSS limit;
-     * allocator arenas, pre-existing mapper/network memory and OS residency are excluded. */
-    if ( !checked_add( st.frontier_bytes_scratch, 16384 + uint64_t( NInputs ) * ( sizeof( frontier_point ) + sizeof( frontier_list ) + sizeof( frontier_list* ) + sizeof( double ) + sizeof( float ) + sizeof( uint32_t ) ), st.frontier_bytes_scratch ) )
-      return decline( "frontier memory budget accounting overflow" );
-    static_assert( alignof( frontier_point ) <= 64 && alignof( frontier_walk_frame ) <= 64 &&
-                       alignof( frontier_decision ) <= 64 && alignof( frontier_list ) <= 64 &&
-                       alignof( node_match_emap<NInputs> ) <= 64,
-                   "frontier array padding bound requires alignment <= 64" );
-    static_assert( std::is_trivially_destructible_v<frontier_point> &&
-                       std::is_trivially_destructible_v<frontier_walk_frame> &&
-                       std::is_trivially_destructible_v<frontier_decision> &&
-                       std::is_trivially_destructible_v<frontier_list> &&
-                       std::is_trivially_destructible_v<node_match_emap<NInputs>>,
-                   "frontier accounting assumes trivial array destruction" );
-    uint64_t req_bytes = 0, demand_bytes = 0, decision_bytes = 0, direct_bytes = 0, merged_bytes = 0;
-    if ( !checked_mul( nodes, sizeof( std::array<double, 2> ), req_bytes ) ||
-         !checked_mul( nodes, sizeof( std::array<bool, 2> ), demand_bytes ) ||
-         !checked_mul( nodes, sizeof( frontier_decision ), decision_bytes ) ||
-         !checked_mul( direct_capacity, sizeof( frontier_point ), direct_bytes ) ||
-         !checked_mul( merged_capacity, sizeof( frontier_point ), merged_bytes ) )
-      return decline( "frontier memory budget accounting overflow" );
-    std::array<uint64_t, 14> const allocation_requests{
-        st.frontier_bytes_sharing, st.frontier_bytes_saved_matches, req_bytes,
-        st.frontier_bytes_points, st.frontier_bytes_headers, direct_bytes, direct_bytes,
-        merged_bytes, uint64_t( 2 * limit ) * sizeof( frontier_point ), walk_bytes,
-        visit_bytes, req_bytes, demand_bytes, decision_bytes };
-    st.frontier_bytes_allocator = 0;
-    for ( auto request : allocation_requests )
-    {
-      uint64_t accounted = 0;
-      if ( !frontier_allocation_bytes( request, accounted ) ||
-           !checked_add( st.frontier_bytes_allocator, accounted - request, st.frontier_bytes_allocator ) )
-        return decline( "frontier memory budget accounting overflow" );
-    }
-    st.frontier_bytes = 0;
-    for ( uint64_t component : { st.frontier_bytes_points, st.frontier_bytes_headers,
-                                 st.frontier_bytes_saved_matches, st.frontier_bytes_sharing, st.frontier_bytes_resolution,
-                                 st.frontier_bytes_scratch, st.frontier_bytes_allocator } )
-      if ( !checked_add( st.frontier_bytes, component, st.frontier_bytes ) )
-        return decline( "frontier memory budget accounting overflow" );
-    long double const budget_bytes = static_cast<long double>( ps.frontier_mem_budget_mb ) * 1048576.0L;
-    if ( !std::isfinite( ps.frontier_mem_budget_mb ) || ps.frontier_mem_budget_mb < 0 ||
-         budget_bytes >= static_cast<long double>( std::numeric_limits<uint64_t>::max() ) )
-      return decline( "invalid or overflowing frontier_mem_budget_mb budget" );
-    if ( st.frontier_bytes > std::numeric_limits<std::size_t>::max() ||
-         static_cast<long double>( st.frontier_bytes ) > budget_bytes )
-      return decline( "total incremental frontier storage exceeds frontier_mem_budget_mb budget" );
-
-    /* All owning arrays have exact extents. They die at round exit (including declines), so
-     * repeated rounds cannot overlap retained auxiliary capacity with the next admission. */
-    auto frontier_share = std::make_unique<std::array<float, 2>[]>( nodes );
-    for ( uint32_t i = 0; i < ntk.size(); ++i )
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-        frontier_share[i][ph] = ps.frontier_share == emap_params::frontier_share_t::cover
-                                    ? std::max( 1.0f, static_cast<float>( node_match[i].map_refs[ph] ) )
-                                    : std::max( 1.0f, node_match[i].est_refs[ph] );
-
-    st.frontier_area_before = area;
-    st.frontier_delay_before = frontier_current_delay();
-    /* the entering cover, restored whole if the resolution does not improve on it */
-    auto saved_match = std::make_unique<node_match_emap<NInputs>[]>( nodes );
-    std::copy( node_match.begin(), node_match.end(), saved_match.get() );
-    double const saved_area = area;
-    uint32_t const saved_inv = inv;
-
-    /* required times at the outputs of the CURRENT cover (the delay target the round keeps) */
-    delay = st.frontier_delay_before;
-    compute_required_time( true );
-    auto po_req = std::make_unique<std::array<double, 2>[]>( nodes );
-    std::fill_n( po_req.get(), nodes, std::array<double, 2>{ std::numeric_limits<double>::max(), std::numeric_limits<double>::max() } );
-    ntk.foreach_po( [&]( auto const& s ) {
-      auto const index = ntk.node_to_index( ntk.get_node( s ) );
-      uint8_t const ph = ntk.is_complemented( s ) ? 1 : 0;
-      po_req[index][ph] = std::min<double>( po_req[index][ph], node_match[index].required[ph] );
-    } );
-
-    /* forward: per-node frontiers in topological order */
-    auto points = std::make_unique<frontier_point[]>( point_count );
-    auto fr = std::make_unique<std::array<frontier_list, 2>[]>( nodes );
-    for ( uint64_t i = 0; i < nodes; ++i )
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-        fr[i][ph] = { points.get() + ( 2 * i + ph ) * limit, 0, limit };
-    auto direct_points0 = std::make_unique<frontier_point[]>( direct_capacity );
-    auto direct_points1 = std::make_unique<frontier_point[]>( direct_capacity );
-    auto merged_points = std::make_unique<frontier_point[]>( merged_capacity );
-    auto all_points = std::make_unique<frontier_point[]>( 2 * limit );
-    auto walk_frames = std::make_unique<frontier_walk_frame[]>( nodes );
-    auto visit_log = std::make_unique<uint64_t[]>( visit_capacity );
-    std::array<frontier_list, 2> direct{ frontier_list{ direct_points0.get(), 0, direct_capacity },
-                                         frontier_list{ direct_points1.get(), 0, direct_capacity } };
-    frontier_list merged{ merged_points.get(), 0, merged_capacity };
-    frontier_list all{ all_points.get(), 0, 2 * limit };
-    for ( auto const& n : topo_order )
-    {
-      if ( ntk.is_constant( n ) || ntk.is_pi( n ) )
-        continue;
-      uint32_t const index = ntk.node_to_index( n );
-      direct[0].clear();
-      direct[1].clear();
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-      {
-        uint16_t cut_index = 0;
-        for ( auto& cut : cuts[index] )
-        {
-          if ( ( *cut )->ignore || ( *cut )->supergates[ph] == nullptr )
-          {
-            ++cut_index;
-            continue;
-          }
-          auto const negation = ( *cut )->negations[ph];
-          merged.clear();
-          for ( auto const& gate : *( *cut )->supergates[ph] )
-            frontier_merge_match( index, ph, gate, static_cast<uint16_t>( gate.polarity ^ negation ), cut_index, *cut, fr.get(), merged, frontier_share.get() );
-          frontier_prune( merged, limit );
-          for ( auto const& p : merged )
-            direct[ph].push_back( p );
-          ++cut_index;
-        }
-        if ( frontier_prune( direct[ph], limit ) )
-          ++st.frontier_trimmed;
-      }
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-      {
-        all.clear();
-        for ( auto const& p : direct[ph] )
-          all.push_back( p );
-        double const inv_delay = inv_delay_at( index, ph );
-        for ( auto const& p : direct[ph ^ 1] )
-          all.push_back( frontier_point{ p.arrival + inv_delay, p.cost + static_cast<float>( lib_inv_area ), p.gate, p.cut, p.polarity, true } );
-        if ( frontier_prune( all, limit ) )
-          ++st.frontier_trimmed;
-        st.frontier_max_size = std::max<uint32_t>( st.frontier_max_size, static_cast<uint32_t>( all.size() ) );
-        for ( auto const& p : all )
-          fr[index][ph].push_back( p );
-      }
-      if ( !fr[index][0].empty() || !fr[index][1].empty() )
-        ++st.frontier_nodes;
-    }
-
-    /* backward: resolve each demanded (node, phase) against its required time */
-    auto req = std::make_unique<std::array<double, 2>[]>( nodes );
-    std::copy_n( po_req.get(), nodes, req.get() );
-    auto demanded = std::make_unique<std::array<bool, 2>[]>( nodes );
-    ntk.foreach_po( [&]( auto const& s ) {
-      demanded[ntk.node_to_index( ntk.get_node( s ) )][ntk.is_complemented( s ) ? 1 : 0] = true;
-    } );
-    auto dec = std::make_unique<frontier_decision[]>( nodes );
-    auto cheapest_meeting = [&]( frontier_list const& pts, double r, bool& met ) -> frontier_point const* {
-      frontier_point const* best = nullptr;
-      for ( auto const& p : pts )
-      {
-        if ( p.via_inv )
-          continue;
-        if ( p.arrival <= r + epsilon && ( best == nullptr || p.cost < best->cost ) )
-          best = &p;
-      }
-      met = best != nullptr;
-      if ( best == nullptr ) /* nothing meets it: the fastest direct point */
-        for ( auto const& p : pts )
-          if ( !p.via_inv && ( best == nullptr || p.arrival < best->arrival ) )
-            best = &p;
-      return best;
-    };
-    uint32_t unmet = 0;
-    for ( auto it = topo_order.rbegin(); it != topo_order.rend(); ++it )
-    {
-      if ( ntk.is_constant( *it ) || ntk.is_pi( *it ) )
-        continue;
-      uint32_t const index = ntk.node_to_index( *it );
-      if ( !demanded[index][0] && !demanded[index][1] )
-        continue;
-      double const inf = std::numeric_limits<double>::max();
-      double const r0 = demanded[index][0] ? req[index][0] : inf;
-      double const r1 = demanded[index][1] ? req[index][1] : inf;
-
-      /* option: each demanded phase direct */
-      struct option
-      {
-        frontier_point const* p[2]{ nullptr, nullptr };
-        int inverted{ -1 };
-        bool met{ true };
-        float cost{ 0 };
-        bool ok{ true };
-      };
-      auto direct_option = [&]() {
-        option o;
-        for ( uint8_t ph = 0; ph < 2; ++ph )
-        {
-          if ( !demanded[index][ph] )
-            continue;
-          bool met = false;
-          o.p[ph] = cheapest_meeting( fr[index][ph], ph ? r1 : r0, met );
-          if ( o.p[ph] == nullptr )
-          {
-            o.ok = false;
-            return o;
-          }
-          o.met = o.met && met;
-          o.cost += o.p[ph]->cost;
-        }
-        return o;
-      };
-      /* option: `src` direct, the other phase from it through the inverter */
-      auto inverter_option = [&]( uint8_t src ) {
-        option o;
-        uint8_t const dst = src ^ 1;
-        double const need = std::min( src ? r1 : r0, ( dst ? r1 : r0 ) - inv_delay_at( index, dst ) );
-        bool met = false;
-        o.p[src] = cheapest_meeting( fr[index][src], need, met );
-        if ( o.p[src] == nullptr || !demanded[index][dst] )
-        {
-          o.ok = false;
-          return o;
-        }
-        o.met = met;
-        o.inverted = dst;
-        o.cost = o.p[src]->cost + static_cast<float>( lib_inv_area );
-        return o;
-      };
-      std::array<option, 3> opts{ direct_option(), inverter_option( 0 ), inverter_option( 1 ) };
-      option const* best = nullptr;
-      for ( auto const& o : opts )
-      {
-        if ( !o.ok )
-          continue;
-        if ( best == nullptr || ( o.met && !best->met ) || ( o.met == best->met && o.cost < best->cost - epsilon ) )
-          best = &o;
-      }
-      if ( best == nullptr )
-      {
-        std::copy_n( saved_match.get(), nodes, node_match.begin() );
-        return decline( "a covered node has no implementable phase" );
-      }
-      if ( !best->met )
-        ++unmet;
-
-      frontier_decision& d = dec[index];
-      d.inverted = best->inverted;
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-      {
-        if ( best->p[ph] == nullptr )
-          continue;
-        d.used[ph] = true;
-        d.pick[ph] = *best->p[ph];
-        /* the phase's own requirement, tightened by the inverted phase it also feeds */
-        double r = ph ? r1 : r0;
-        if ( best->inverted == ( ph ^ 1 ) )
-          r = std::min( r, ( ph ? r0 : r1 ) - inv_delay_at( index, ph ^ 1 ) );
-        auto const& cut = cuts[index][d.pick[ph].cut];
-        uint32_t i = 0;
-        for ( auto l : cut )
-        {
-          uint8_t const lph = ( d.pick[ph].polarity >> i ) & 1;
-          req[l][lph] = std::min( req[l][lph], r - gate_delay( d.pick[ph].gate, i, index, ph ) );
-          demanded[l][lph] = true;
-          ++i;
-        }
-      }
-    }
-
-    /* Use bounded iterative references for BOTH rebuilding and every exact-cleanup trial.
-     * Scoped reset also protects mapper state on errors or early exits. */
-    struct workspace_reset
-    {
-      emap_impl& owner;
-      ~workspace_reset()
-      {
-        owner.frontier_frames = nullptr;
-        owner.frontier_visits = nullptr;
-        owner.frontier_frame_capacity = owner.frontier_visit_capacity = owner.frontier_visit_count = 0;
-      }
-    } reset{ *this };
-    frontier_frames = walk_frames.get();
-    frontier_visits = visit_log.get();
-    frontier_frame_capacity = nodes;
-    frontier_visit_capacity = visit_capacity;
-    frontier_visit_count = 0;
-
-    /* apply: rewrite every resolved node, then rebuild references from the outputs down */
-    uint32_t cut_changes = 0, gate_changes = 0;
-    for ( auto const& n : topo_order )
-    {
-      if ( ntk.is_constant( n ) || ntk.is_pi( n ) )
-        continue;
-      uint32_t const index = ntk.node_to_index( n );
-      frontier_decision const& d = dec[index];
-      if ( !d.used[0] && !d.used[1] )
-        continue;
-      auto& nd = node_match[index];
-      for ( uint8_t ph = 0; ph < 2; ++ph )
-      {
-        if ( !d.used[ph] )
-          continue;
-        bool const was_live = nd.map_refs[ph] > 0 && nd.best_gate[ph] != nullptr;
-        if ( was_live && nd.best_cut[ph] != d.pick[ph].cut )
-          ++cut_changes;
-        else if ( was_live && nd.best_gate[ph] != d.pick[ph].gate )
-          ++gate_changes;
-        nd.best_gate[ph] = d.pick[ph].gate;
-        nd.best_cut[ph] = d.pick[ph].cut;
-        nd.phase[ph] = d.pick[ph].polarity;
-        nd.area[ph] = static_cast<float>( d.pick[ph].gate->area );
-        nd.flows[ph] = d.pick[ph].cost;
-      }
-      nd.multioutput_match[0] = nd.multioutput_match[1] = false;
-      if ( d.used[0] && d.used[1] )
-      {
-        nd.same_match = false;
-      }
-      else
-      {
-        /* one direct phase: the other (if demanded) is its complement through the inverter */
-        uint8_t const src = d.used[0] ? 0 : 1;
-        uint8_t const dst = src ^ 1;
-        nd.same_match = true;
-        nd.best_gate[dst] = nullptr;
-        nd.best_cut[dst] = nd.best_cut[src];
-        nd.phase[dst] = nd.phase[src];
-        nd.area[dst] = nd.area[src];
-      }
-    }
-    for ( auto& nd : node_match )
-      nd.map_refs[0] = nd.map_refs[1] = 0u;
-    ntk.foreach_po( [&]( auto const& s ) {
-      frontier_ref_signal( ntk.node_to_index( ntk.get_node( s ) ), ntk.is_complemented( s ) ? 1 : 0 );
-    } );
-    propagate_arrival_times();
-
-    /* exact-area clean-up against the resolved cover's own required times */
-    for ( uint32_t round = 0; round < std::max( 1u, ps.ela_rounds ); ++round )
-    {
-      delay = frontier_current_delay();
-      compute_required_time( true );
-      if ( !compute_mapping_exact_reversed<false>( false ) )
-        return false;
-    }
-
-    st.frontier_ran = true;
-    st.frontier_cut_changes = cut_changes;
-    st.frontier_gate_changes = gate_changes;
-    st.frontier_unmet = unmet;
-    st.frontier_area_after = area;
-    st.frontier_delay_after = frontier_current_delay();
-
-    /* Keep the resolution only where it did what it is for: the same delay target (every output
-     * still meets the required time it entered with) at a smaller exact area. Otherwise the
-     * entering cover comes back unchanged and the stats say so. */
-    bool meets = unmet == 0u;
-    ntk.foreach_po( [&]( auto const& s ) {
-      auto const index = ntk.node_to_index( ntk.get_node( s ) );
-      uint8_t const ph = ntk.is_complemented( s ) ? 1 : 0;
-      if ( node_match[index].arrival[ph] > po_req[index][ph] + epsilon )
-        meets = false;
-    } );
-    st.frontier_kept = meets && area < saved_area - epsilon;
-    if ( !st.frontier_kept )
-    {
-      std::copy_n( saved_match.get(), nodes, node_match.begin() );
-      inv = saved_inv;
-      propagate_arrival_times(); /* restores loads, arrivals and area from the restored choices */
-      area = saved_area;
-    }
-    delay = frontier_current_delay();
-    return true;
-  }
-
-  /* --- end frontier ------------------------------------------------------------------------ */
 
   inline void match_propagate_required( uint32_t index )
   {
@@ -3548,16 +2527,6 @@ private:
     update_node_loads();
     recompute_arrivals_and_required();
 
-    /* Re-bind each covered node against the required times of the COMPLETE cover (area-delay
-     * frontier), then restore consistency again: the re-selection changes arrivals, and leaving
-     * the required times derived from the old ones is the same staleness trap the load
-     * refinement above has to avoid. */
-    if ( curve_budget > 0 )
-    {
-      reselect_from_curves();
-      recompute_arrivals_and_required();
-    }
-
     return true;
   }
 
@@ -3734,16 +2703,6 @@ private:
      * (arrival, required) consistency the moved delay model broke. */
     update_node_loads();
     recompute_arrivals_and_required();
-
-    /* Re-bind each covered node against the required times of the COMPLETE cover (area-delay
-     * frontier), then restore consistency again: the re-selection changes arrivals, and leaving
-     * the required times derived from the old ones is the same staleness trap the load
-     * refinement above has to avoid. */
-    if ( curve_budget > 0 )
-    {
-      reselect_from_curves();
-      recompute_arrivals_and_required();
-    }
 
     return true;
   }
@@ -4077,11 +3036,6 @@ private:
     bool best_legal = false;
     /* arrival of the incumbent chosen in this round (a stored arrival may be from an earlier one) */
     double best_rank = std::numeric_limits<float>::max();
-    /* the frontier is rebuilt with the match: a point from a previous round would carry a cut
-     * index that no longer means the same thing */
-    if ( curve_budget > 0 && index < curves.size() )
-      curves[index][phase].size = 0;
-
     /* unmap multioutput */
     node_data.multioutput_match[phase] = false;
 
@@ -4143,12 +3097,6 @@ private:
           if ( worst_arrival > node_data.required[phase] + epsilon || worst_arrival >= std::numeric_limits<float>::max() )
             skip = true;
         }
-
-        /* every feasible candidate is offered to the node's frontier, so a post-cover
-         * re-selection has real alternatives to choose from (see reselect_from_curves) */
-        if ( !skip )
-          curve_offer( index, phase, &gate, worst_arrival, gate.area, area_local, gate_polarity,
-                       cut_index, cut->size() );
 
         /* electrical model: a drive that can legally carry the signal's load outranks one
          * that cannot; among equals the usual cost comparison decides. Inert with the model
@@ -5582,8 +4530,6 @@ private:
   template<bool SwitchActivity>
   float cut_ref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
-    if constexpr ( !SwitchActivity )
-      if ( frontier_frames ) return frontier_cut_walk( cut, n, phase, frontier_walk_mode::reference );
     auto const& node_data = node_match[ntk.node_to_index( n )];
     float count;
 
@@ -5664,9 +4610,6 @@ private:
   template<bool SwitchActivity>
   float cut_deref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
-    if constexpr ( !SwitchActivity )
-      if ( frontier_frames )
-        return frontier_cut_walk( cut, n, phase, frontier_walk_mode::dereference );
     auto const& node_data = node_match[ntk.node_to_index( n )];
     float count;
 
@@ -5746,17 +4689,6 @@ private:
   template<bool SwitchActivity>
   float cut_measure_mffc( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
-    if constexpr ( !SwitchActivity )
-    {
-      if ( frontier_frames )
-      {
-        frontier_visit_count = 0;
-        float const count = frontier_cut_walk( cut, n, phase, frontier_walk_mode::visit );
-        for ( std::size_t i = 0; i < frontier_visit_count; ++i )
-          --node_match[frontier_visits[i] >> 1].map_refs[frontier_visits[i] & 1];
-        return count;
-      }
-    }
     tmp_visited.clear();
 
     float count = cut_ref_visit<SwitchActivity>( cut, n, phase );
@@ -5774,9 +4706,6 @@ private:
   template<bool SwitchActivity>
   float cut_ref_visit( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
-    if constexpr ( !SwitchActivity )
-      if ( frontier_frames )
-        return frontier_cut_walk( cut, n, phase, frontier_walk_mode::visit );
     auto const& node_data = node_match[ntk.node_to_index( n )];
     float count;
 
@@ -7550,18 +6479,6 @@ private:
   };
   std::vector<std::array<buffer_choice, 2>> node_buffers;
   bool buffer_stage{ false };
-
-  /* bounded per-node, per-phase area-delay frontier (`curve_points` only; empty otherwise). The
-   * frontier school is the memory-hungry one, so the budget is hard-capped. */
-  static constexpr uint32_t max_curve_points = 8;
-  static constexpr uint32_t max_frontier_points = 16;
-  struct curve_set
-  {
-    std::array<best_gate_emap<NInputs>, max_curve_points> points{};
-    uint8_t size{ 0 };
-  };
-  std::vector<std::array<curve_set, 2>> curves;
-  uint32_t curve_budget{ 0 };
 
   /* lib buffer info */
   float lib_buf_area;
